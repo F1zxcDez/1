@@ -1,0 +1,538 @@
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include <Adafruit_NeoPixel.h>
+
+// ==========================================
+// 1. ПОДКЛЮЧЕНИЕ
+// ==========================================
+
+#define SENSOR1_PIN A0
+#define SENSOR2_PIN A1
+
+#define BUTTON_PIN 2
+#define LED_PIN 6
+
+#define LED_COUNT 9
+
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+
+Adafruit_NeoPixel strip(
+  LED_COUNT,
+  LED_PIN,
+  NEO_GRB + NEO_KHZ800
+);
+
+// ==========================================
+// 2. НАСТРОЙКИ ДАТЧИКОВ
+// ==========================================
+
+// Порог изменения показаний первого датчика
+const int SENSOR1_THRESHOLD = 100;
+
+// Порог изменения показаний второго датчика
+const int SENSOR2_THRESHOLD = 100;
+
+// Количество подтверждающих измерений
+const int TRIGGER_COUNT = 5;
+
+// Интервал опроса датчиков (мс)
+const unsigned long SENSOR_INTERVAL = 20;
+
+// ==========================================
+// 3. СОСТОЯНИЯ СИСТЕМЫ
+// ==========================================
+
+enum SystemState {
+  WAITING,
+  RED_LIGHT,
+  YELLOW_LIGHT,
+  GREEN_LIGHT,
+  RUNNING,
+  FINISHED
+};
+
+SystemState state = WAITING;
+
+// ==========================================
+// 4. СЕКУНДОМЕРЫ
+// ==========================================
+
+unsigned long startTime = 0;
+
+unsigned long finishTime1 = 0;
+unsigned long finishTime2 = 0;
+
+bool athlete1Finished = false;
+bool athlete2Finished = false;
+
+// ==========================================
+// 5. ПЕРЕМЕННЫЕ ДАТЧИКОВ
+// ==========================================
+
+// Исходные показания
+int baseline1 = 0;
+int baseline2 = 0;
+
+// Сглаженные показания
+int filtered1 = 0;
+int filtered2 = 0;
+
+// Счётчики подтверждения финиша
+int trigger1 = 0;
+int trigger2 = 0;
+
+// ==========================================
+// 6. ВРЕМЕННЫЕ ПЕРЕМЕННЫЕ
+// ==========================================
+
+unsigned long stateStartTime = 0;
+
+unsigned long lastSensorTime = 0;
+unsigned long lastDisplayTime = 0;
+
+// ==========================================
+// 7. КНОПКА
+// ==========================================
+
+bool buttonState = HIGH;
+bool lastButtonReading = HIGH;
+
+unsigned long lastButtonChange = 0;
+
+const unsigned long DEBOUNCE_TIME = 40;
+
+// ==========================================
+// 8. СВЕТОДИОДНАЯ ЛЕНТА
+// ==========================================
+
+void setColor(byte red, byte green, byte blue) {
+
+  for (int i = 0; i < LED_COUNT; i++) {
+
+    strip.setPixelColor(
+      i,
+      strip.Color(red, green, blue)
+    );
+
+  }
+
+  strip.show();
+}
+
+void ledsOff() {
+  setColor(0, 0, 0);
+}
+
+// ==========================================
+// 9. LCD
+// ==========================================
+
+void printLine(byte row, String message) {
+
+  lcd.setCursor(0, row);
+
+  if (message.length() > 16) {
+    message = message.substring(0, 16);
+  }
+
+  lcd.print(message);
+
+  for (int i = message.length(); i < 16; i++) {
+    lcd.print(" ");
+  }
+}
+
+// ==========================================
+// 10. ФОРМАТИРОВАНИЕ ВРЕМЕНИ
+// ==========================================
+
+String formatTime(unsigned long timeMs) {
+
+  unsigned long centiseconds = timeMs / 10;
+
+  unsigned long seconds = centiseconds / 100;
+
+  unsigned long hundredths = centiseconds % 100;
+
+  char buffer[15];
+
+  sprintf(
+    buffer,
+    "%lu.%02lu",
+    seconds,
+    hundredths
+  );
+
+  return String(buffer);
+}
+
+// ==========================================
+// 11. ИЗМЕРЕНИЕ ИСХОДНЫХ ПОКАЗАНИЙ
+// ==========================================
+
+void measureBaseline() {
+
+  long sum1 = 0;
+  long sum2 = 0;
+
+  const int samples = 50;
+
+  for (int i = 0; i < samples; i++) {
+
+    sum1 += analogRead(SENSOR1_PIN);
+    sum2 += analogRead(SENSOR2_PIN);
+
+    delay(10);
+  }
+
+  baseline1 = sum1 / samples;
+  baseline2 = sum2 / samples;
+
+  filtered1 = baseline1;
+  filtered2 = baseline2;
+
+  Serial.println("BASELINE:");
+
+  Serial.print("Sensor 1: ");
+  Serial.println(baseline1);
+
+  Serial.print("Sensor 2: ");
+  Serial.println(baseline2);
+}
+
+// ==========================================
+// 12. ОТОБРАЖЕНИЕ СЕКУНДОМЕРОВ
+// ==========================================
+
+void updateDisplay() {
+
+  unsigned long now = millis();
+
+  unsigned long time1;
+  unsigned long time2;
+
+  if (athlete1Finished) {
+    time1 = finishTime1;
+  }
+  else {
+    time1 = now - startTime;
+  }
+
+  if (athlete2Finished) {
+    time2 = finishTime2;
+  }
+  else {
+    time2 = now - startTime;
+  }
+
+  String line1 = "S1 " + formatTime(time1) + "s";
+  String line2 = "S2 " + formatTime(time2) + "s";
+
+  printLine(0, line1);
+  printLine(1, line2);
+}
+
+// ==========================================
+// 13. СТАРТОВАЯ ПОСЛЕДОВАТЕЛЬНОСТЬ
+// ==========================================
+
+void startSequence() {
+
+  // Сброс результатов
+  athlete1Finished = false;
+  athlete2Finished = false;
+
+  finishTime1 = 0;
+  finishTime2 = 0;
+
+  trigger1 = 0;
+  trigger2 = 0;
+
+  // Красный свет
+  setColor(255, 0, 0);
+
+  printLine(0, "NA START");
+  printLine(1, "");
+
+  state = RED_LIGHT;
+
+  stateStartTime = millis();
+
+  Serial.println();
+  Serial.println("NEW START SEQUENCE");
+}
+
+// ==========================================
+// 14. ОБРАБОТКА КНОПКИ
+// ==========================================
+
+void checkButton() {
+
+  bool reading = digitalRead(BUTTON_PIN);
+
+  if (reading != lastButtonReading) {
+
+    lastButtonChange = millis();
+  }
+
+  if (millis() - lastButtonChange > DEBOUNCE_TIME) {
+
+    if (reading != buttonState) {
+
+      buttonState = reading;
+
+      if (buttonState == LOW) {
+
+        startSequence();
+
+      }
+    }
+  }
+
+  lastButtonReading = reading;
+}
+
+// ==========================================
+// 15. ПРОВЕРКА ДАТЧИКОВ
+// ==========================================
+
+void checkSensors() {
+
+  if (millis() - lastSensorTime < SENSOR_INTERVAL) {
+    return;
+  }
+
+  lastSensorTime = millis();
+
+  // Считываем датчики
+  int raw1 = analogRead(SENSOR1_PIN);
+  int raw2 = analogRead(SENSOR2_PIN);
+
+  // Сглаживание показаний
+  filtered1 = (filtered1 * 3 + raw1) / 4;
+  filtered2 = (filtered2 * 3 + raw2) / 4;
+
+  // Изменение относительно исходных показаний
+  int change1 = abs(filtered1 - baseline1);
+  int change2 = abs(filtered2 - baseline2);
+
+  // Монитор порта
+  Serial.print("Sensor 1: ");
+  Serial.print(filtered1);
+
+  Serial.print(" | Change: ");
+  Serial.print(change1);
+
+  Serial.print(" || Sensor 2: ");
+  Serial.print(filtered2);
+
+  Serial.print(" | Change: ");
+  Serial.println(change2);
+
+  // Проверяем только во время забега
+  if (state != RUNNING) {
+    return;
+  }
+
+  // ----------------------------------------
+  // СПОРТСМЕН 1
+  // ----------------------------------------
+
+  if (!athlete1Finished) {
+
+    if (change1 >= SENSOR1_THRESHOLD) {
+      trigger1++;
+    }
+    else {
+      trigger1 = 0;
+    }
+
+    if (trigger1 >= TRIGGER_COUNT) {
+
+      finishTime1 = millis() - startTime;
+
+      athlete1Finished = true;
+
+      Serial.println("ATHLETE 1 FINISHED!");
+
+      Serial.print("TIME 1: ");
+      Serial.println(formatTime(finishTime1));
+    }
+  }
+
+  // ----------------------------------------
+  // СПОРТСМЕН 2
+  // ----------------------------------------
+
+  if (!athlete2Finished) {
+
+    if (change2 >= SENSOR2_THRESHOLD) {
+      trigger2++;
+    }
+    else {
+      trigger2 = 0;
+    }
+
+    if (trigger2 >= TRIGGER_COUNT) {
+
+      finishTime2 = millis() - startTime;
+
+      athlete2Finished = true;
+
+      Serial.println("ATHLETE 2 FINISHED!");
+
+      Serial.print("TIME 2: ");
+      Serial.println(formatTime(finishTime2));
+    }
+  }
+
+  // ----------------------------------------
+  // ОБА СПОРТСМЕНА ФИНИШИРОВАЛИ
+  // ----------------------------------------
+
+  if (athlete1Finished && athlete2Finished) {
+
+    state = FINISHED;
+
+    setColor(0, 0, 255);
+
+    Serial.println("BOTH ATHLETES FINISHED!");
+  }
+}
+
+// ==========================================
+// 16. SETUP
+// ==========================================
+
+void setup() {
+
+  Serial.begin(9600);
+
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
+
+  lcd.init();
+  lcd.backlight();
+
+  strip.begin();
+  strip.setBrightness(100);
+
+  ledsOff();
+
+  // Начальное измерение датчиков
+  measureBaseline();
+
+  // Экран ожидания
+  printLine(0, "GTO");
+  printLine(1, "");
+
+  Serial.println("GTO START SYSTEM");
+  Serial.println("READY");
+}
+
+// ==========================================
+// 17. LOOP
+// ==========================================
+
+void loop() {
+
+  checkButton();
+
+  unsigned long now = millis();
+
+  // ----------------------------------------
+  // КРАСНЫЙ СВЕТ
+  // ----------------------------------------
+
+  if (state == RED_LIGHT) {
+
+    if (now - stateStartTime >= 2000) {
+
+      setColor(255, 150, 0);
+
+      printLine(0, "VNIMANIE");
+      printLine(1, "");
+
+      state = YELLOW_LIGHT;
+
+      stateStartTime = now;
+    }
+  }
+
+  // ----------------------------------------
+  // ЖЁЛТЫЙ СВЕТ
+  // ----------------------------------------
+
+  if (state == YELLOW_LIGHT) {
+
+    if (now - stateStartTime >= 2000) {
+
+      setColor(0, 255, 0);
+
+      printLine(0, "MARSH!");
+      printLine(1, "");
+
+      state = GREEN_LIGHT;
+
+      stateStartTime = now;
+    }
+  }
+
+  // ----------------------------------------
+  // ЗЕЛЁНЫЙ СВЕТ
+  // ----------------------------------------
+
+  if (state == GREEN_LIGHT) {
+
+    // Фиксируем исходные показания
+    baseline1 = filtered1;
+    baseline2 = filtered2;
+
+    trigger1 = 0;
+    trigger2 = 0;
+
+    // Одновременный запуск
+    startTime = millis();
+
+    lastSensorTime = millis();
+
+    state = RUNNING;
+
+    Serial.println("START!");
+
+    Serial.print("Baseline 1: ");
+    Serial.println(baseline1);
+
+    Serial.print("Baseline 2: ");
+    Serial.println(baseline2);
+  }
+
+  // ----------------------------------------
+  // РАБОТА СЕКУНДОМЕРОВ
+  // ----------------------------------------
+
+  if (state == RUNNING) {
+
+    checkSensors();
+
+    if (millis() - lastDisplayTime >= 50) {
+
+      lastDisplayTime = millis();
+
+      updateDisplay();
+    }
+  }
+
+  // ----------------------------------------
+  // ЗАВЕРШЕНИЕ
+  // ----------------------------------------
+
+  if (state == FINISHED) {
+
+    if (millis() - lastDisplayTime >= 50) {
+
+      lastDisplayTime = millis();
+
+      updateDisplay();
+    }
+  }
+}
